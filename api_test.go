@@ -297,6 +297,29 @@ func TestAPIRequestRejectsRedirect(t *testing.T) {
 	}
 }
 
+func TestAPIRequestRejectsIncompleteBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "10")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	_, err := apiRequestContext(context.Background(), server.URL, http.MethodGet, "/", "", nil)
+	if !isTransientAPIError(err) {
+		t.Fatalf("expected a transient error for an incomplete body, got %v", err)
+	}
+}
+
+func TestAPIRequestRejectsOversizedBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, "{}", strings.Repeat(" ", 1<<20))
+	}))
+	defer server.Close()
+	_, err := apiRequestContext(context.Background(), server.URL, http.MethodGet, "/", "", nil)
+	if !errors.Is(err, errAPIResponseTooLarge) || isTransientAPIError(err) {
+		t.Fatalf("expected a permanent error for an oversized body, got %v", err)
+	}
+}
+
 func TestConnectionLoopRetriesTransientNegotiationFailure(t *testing.T) {
 	attempts := 0
 	permanent := &apiError{StatusCode: http.StatusUnauthorized, err: errors.New("unauthorized")}
@@ -350,5 +373,20 @@ func TestPollNegotiationResponseDeletesRequestOnPollError(t *testing.T) {
 	_, err := pollNegotiationResponse(context.Background(), request, "test-token", "test-id", "CONNECT_RESPONSE", 0, maxConsecutivePollErrors)
 	if !errors.Is(err, transient) || len(methods) != maxConsecutivePollErrors+1 || methods[len(methods)-1] != http.MethodDelete {
 		t.Fatalf("methods = %v, err = %v; want exhausted polls, then DELETE", methods, err)
+	}
+}
+
+func TestAPIRequestPreservesHTTPStatusOnBodyReadFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "10")
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+
+	_, err := apiRequestContext(context.Background(), server.URL, http.MethodGet, "/", "", nil)
+	var apiErr *apiError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized ||
+		!strings.Contains(err.Error(), "401 Unauthorized") || isTransientAPIError(err) {
+		t.Fatalf("expected a permanent error reporting HTTP 401 Unauthorized, got %v", err)
 	}
 }

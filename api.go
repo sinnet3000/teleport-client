@@ -139,11 +139,27 @@ func normalizeInviteSecret(value string) (string, error) {
 	return strings.ToLower(value), nil
 }
 
-var teleportHTTPClient = &http.Client{
-	Timeout: 30 * time.Second,
-	CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	},
+const maxAPIResponseBytes = 1 << 20
+
+var (
+	teleportHTTPClient = &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	errAPIResponseTooLarge = errors.New("API response exceeds 1 MiB")
+)
+
+func readAPIResponse(body io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxAPIResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxAPIResponseBytes {
+		return nil, errAPIResponseTooLarge
+	}
+	return data, nil
 }
 
 func fetchMetadataContext(ctx context.Context, token string) (*metadataResponse, error) {
@@ -165,9 +181,9 @@ func fetchMetadataContext(ctx context.Context, token string) (*metadataResponse,
 	}
 	defer resp.Body.Close()
 	appLog.Debug("API response", "method", http.MethodGet, "path", "/metadata", "status", resp.StatusCode, "duration", time.Since(started).Round(time.Millisecond))
-	data, err := io.ReadAll(resp.Body)
+	data, err := readAPIResponse(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("api GET /metadata: %s (reading response body: %w)", resp.Status, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		debugAPIErrorResponse(appLog, http.MethodGet, "/metadata", data, token)
@@ -244,7 +260,14 @@ func apiRequestContext(ctx context.Context, baseURL, method, path, token string,
 	}
 	defer resp.Body.Close()
 	appLog.Debug("API response", "method", method, "path", path, "status", resp.StatusCode, "duration", time.Since(started).Round(time.Millisecond))
-	data, _ := io.ReadAll(resp.Body)
+	data, err := readAPIResponse(resp.Body)
+	if err != nil {
+		status := resp.StatusCode
+		if status >= 200 && status < 300 && !errors.Is(err, errAPIResponseTooLarge) {
+			status = 0 // An interrupted successful response is a transport failure.
+		}
+		return nil, &apiError{StatusCode: status, err: fmt.Errorf("api %s %s: %s (reading response body: %w)", method, path, resp.Status, err)}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		knownSecrets := append([]string{token}, collectSensitiveStrings(reqBody)...)
 		debugAPIErrorResponse(appLog, method, path, data, knownSecrets...)
