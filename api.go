@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha512"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -176,6 +177,7 @@ func fetchMetadataContext(ctx context.Context, token string) (*metadataResponse,
 // StatusCode is 0 for a network-level failure with no response.
 type apiError struct {
 	StatusCode int
+	permanent  bool
 	err        error
 }
 
@@ -183,7 +185,7 @@ func (e *apiError) Error() string { return e.err.Error() }
 func (e *apiError) Unwrap() error { return e.err }
 
 func (e *apiError) transient() bool {
-	return e.StatusCode == 0 || e.StatusCode >= 500 || e.StatusCode == http.StatusTooManyRequests
+	return !e.permanent && (e.StatusCode == 0 || e.StatusCode >= 500 || e.StatusCode == http.StatusTooManyRequests)
 }
 
 func isTransientAPIError(err error) bool {
@@ -229,7 +231,11 @@ func apiRequestContext(ctx context.Context, baseURL, method, path, token string,
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, &apiError{err: fmt.Errorf("api %s %s request canceled: %w", method, path, ctxErr)}
 		}
-		return nil, &apiError{err: fmt.Errorf("api %s %s request failed: %s", method, path, redactAPIError(err, token))}
+		var certErr *tls.CertificateVerificationError
+		return nil, &apiError{
+			permanent: errors.As(err, &certErr),
+			err:       fmt.Errorf("api %s %s request failed: %s", method, path, redactAPIError(err, token)),
+		}
 	}
 	defer resp.Body.Close()
 	appLog.Debug("API response", "method", method, "path", path, "status", resp.StatusCode, "duration", time.Since(started).Round(time.Millisecond))
@@ -288,6 +294,25 @@ func pollForResponseWithContext(ctx context.Context, request func(method, path, 
 		}
 	}
 	return nil, nil
+}
+
+var errNegotiationTimeout = errors.New("negotiation timed out")
+
+// pollNegotiationResponse releases a submitted request before the caller retries or returns.
+func pollNegotiationResponse(ctx context.Context, request func(method, path, token string, body interface{}) (*apiResponse, error), token, requestID, want string, interval time.Duration, maxTries int) (*apiResponse, error) {
+	if requestID == "" {
+		return nil, errors.New("negotiation response missing request ID")
+	}
+	defer func() {
+		if ctx.Err() == nil {
+			_, _ = request(http.MethodDelete, "/"+requestID, token, nil)
+		}
+	}()
+	response, err := pollForResponseWithContext(ctx, request, token, requestID, want, interval, maxTries)
+	if err == nil && response == nil {
+		return nil, fmt.Errorf("%w waiting for %s", errNegotiationTimeout, want)
+	}
+	return response, err
 }
 
 func waitForContext(ctx context.Context, duration time.Duration) bool {

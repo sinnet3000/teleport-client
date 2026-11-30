@@ -85,25 +85,31 @@ func runClient(ctx context.Context, flags cliFlags) error {
 	if err != nil {
 		return err
 	}
-	reconnectBackoff := 2 * time.Second
+	return runConnectionLoop(ctx, func(attempt int) (connectionAttemptResult, error) {
+		return runConnectionAttempt(ctx, flags, &session, attempt)
+	}, 2*time.Second)
+}
+
+func runConnectionLoop(ctx context.Context, connect func(int) (connectionAttemptResult, error), initialBackoff time.Duration) error {
+	reconnectBackoff := initialBackoff
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		result, err := runConnectionAttempt(ctx, flags, &session, attempt)
+		result, err := connect(attempt)
 		if result.printedConfig {
 			return nil
 		}
 		if err != nil && errors.Is(err, context.Canceled) {
 			return err
 		}
-		if !result.tunnelStarted {
+		if !result.tunnelStarted && !isTransientAPIError(err) && !errors.Is(err, errNegotiationTimeout) {
 			return err
 		}
 		if result.tunnelDuration >= 5*time.Minute {
-			reconnectBackoff = 2 * time.Second
+			reconnectBackoff = initialBackoff
 		}
-		appLog.Warn("Teleport tunnel disconnected; renegotiating", "error", err, "backoff", reconnectBackoff)
+		appLog.Warn("Teleport connection attempt ended; retrying", "error", err, "backoff", reconnectBackoff)
 		if !waitForContext(ctx, reconnectBackoff) {
 			return ctx.Err()
 		}
@@ -475,19 +481,14 @@ func fetchICEConfiguration(ctx context.Context, sessionToken, sessionSecret stri
 		return nil, err
 	}
 
-	poll, err := pollForResponseWithContext(ctx, apiRequestFunc(ctx), sessionToken, iceReq.TeleportRequestID, "ICE_CONFIGURATION", responsePollInterval, 100)
+	poll, err := pollNegotiationResponse(ctx, apiRequestFunc(ctx), sessionToken, iceReq.TeleportRequestID, "ICE_CONFIGURATION", responsePollInterval, 100)
 	if err != nil {
 		return nil, err
 	}
-	var ice []iceServer
-	if poll != nil {
-		ice = poll.IceConfiguration
+	if len(poll.IceConfiguration) == 0 {
+		return nil, errors.New("ICE_CONFIGURATION response contained no ICE servers")
 	}
-	if len(ice) == 0 {
-		return nil, errors.New("timed out waiting for ICE_CONFIGURATION")
-	}
-	_, _ = apiRequestContext(ctx, apiBase, "DELETE", "/"+iceReq.TeleportRequestID, sessionToken, nil)
-	return ice, nil
+	return poll.IceConfiguration, nil
 }
 
 // gatherLocalCandidates collects interface and server-reflexive candidates
@@ -539,15 +540,7 @@ func connectAndAwaitResponse(ctx context.Context, session sessionResult, name, p
 		return nil, err
 	}
 
-	connResp, err := pollForResponseWithContext(ctx, apiRequestFunc(ctx), session.Token, connectReq.TeleportRequestID, "CONNECT_RESPONSE", responsePollInterval, 200)
-	if err != nil {
-		return nil, err
-	}
-	if connResp == nil {
-		return nil, errors.New("timed out waiting for CONNECT_RESPONSE")
-	}
-	_, _ = apiRequestContext(ctx, apiBase, "DELETE", "/"+connectReq.TeleportRequestID, session.Token, nil)
-	return connResp, nil
+	return pollNegotiationResponse(ctx, apiRequestFunc(ctx), session.Token, connectReq.TeleportRequestID, "CONNECT_RESPONSE", responsePollInterval, 200)
 }
 
 // negotiateEndpoint determines which candidate address to use as the

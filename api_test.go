@@ -274,3 +274,59 @@ func TestNormalizeInviteSecret(t *testing.T) {
 		}
 	}
 }
+
+func TestConnectionLoopRetriesTransientNegotiationFailure(t *testing.T) {
+	attempts := 0
+	permanent := &apiError{StatusCode: http.StatusUnauthorized, err: errors.New("unauthorized")}
+	err := runConnectionLoop(context.Background(), func(attempt int) (connectionAttemptResult, error) {
+		attempts++
+		switch attempt {
+		case 1:
+			return connectionAttemptResult{tunnelStarted: true}, errTunnelRenegotiationRequired
+		case 2:
+			return connectionAttemptResult{}, &apiError{StatusCode: http.StatusServiceUnavailable, err: errors.New("service unavailable")}
+		case 3:
+			request := func(method, path, token string, body interface{}) (*apiResponse, error) {
+				return &apiResponse{ResponseType: "PENDING"}, nil
+			}
+			_, err := pollNegotiationResponse(context.Background(), request, "test-token", "test-id", "ICE_CONFIGURATION", 0, 1)
+			return connectionAttemptResult{}, err
+		default:
+			return connectionAttemptResult{}, permanent
+		}
+	}, time.Millisecond)
+	if attempts != 4 || !errors.Is(err, permanent) {
+		t.Fatalf("attempts = %d, err = %v; want 4 attempts and the permanent error", attempts, err)
+	}
+}
+
+func TestAPIRequestCertificateFailureIsPermanent(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	_, err := apiRequestContext(context.Background(), server.URL, http.MethodGet, "/", "", nil)
+	if err == nil || isTransientAPIError(err) {
+		t.Fatalf("expected a permanent certificate error, got %v", err)
+	}
+}
+
+func TestPollNegotiationResponseDeletesRequestOnPollError(t *testing.T) {
+	transient := &apiError{StatusCode: http.StatusServiceUnavailable, err: errors.New("unavailable")}
+	var methods []string
+	request := func(method, path, token string, _ interface{}) (*apiResponse, error) {
+		methods = append(methods, method)
+		if path != "/test-id" || token != "test-token" {
+			t.Fatalf("unexpected path or token: %q %q", path, token)
+		}
+		if method == http.MethodDelete {
+			return &apiResponse{}, nil
+		}
+		return nil, transient
+	}
+	_, err := pollNegotiationResponse(context.Background(), request, "test-token", "test-id", "CONNECT_RESPONSE", 0, maxConsecutivePollErrors)
+	if !errors.Is(err, transient) || len(methods) != maxConsecutivePollErrors+1 || methods[len(methods)-1] != http.MethodDelete {
+		t.Fatalf("methods = %v, err = %v; want exhausted polls, then DELETE", methods, err)
+	}
+}
