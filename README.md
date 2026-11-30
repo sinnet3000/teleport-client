@@ -102,9 +102,10 @@ endpoints if the first WireGuard handshake does not complete. If an established
 tunnel later stops answering its in-tunnel health probe for about one minute,
 the client compares the probe failure with WireGuard handshake and receive
 progress. It keeps a demonstrably active tunnel up if only the echo service is
-unavailable; otherwise it automatically cycles the known compatible endpoints
-with bounded backoff. If those endpoints remain unreachable, it closes the old
-tunnel and performs a fresh ICE/CONNECT negotiation with the saved session so
+unavailable; otherwise it tries the current endpoint first, then the next known candidate
+while the 30-second scan budget allows. It starts no new switch after the
+deadline. If the scan finds no WireGuard progress, it closes the old tunnel
+and performs a fresh ICE/CONNECT negotiation with the saved session so
 the console can advertise a new UDP tuple. The SOCKS listener is recreated as
 part of that recovery; existing connections cannot survive a broken tunnel.
 

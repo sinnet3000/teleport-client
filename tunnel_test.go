@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"slices"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -96,4 +99,98 @@ func TestBuildEndpointRecoveryOrderStartsWithCurrentAndDeduplicates(t *testing.T
 	if !slices.Equal(got, want) {
 		t.Fatalf("recovery order = %#v, want %#v", got, want)
 	}
+}
+
+func TestEndpointRecoveryEmptyListSignalsWithoutBackoff(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	exhausted := make(chan endpointRecoveryResult, 1)
+	recoverWireGuardEndpoints(ctx, nil, "", "", nil, nil, "", exhausted)
+	select {
+	case result := <-exhausted:
+		if result.active {
+			t.Fatal("empty scan reported an active path")
+		}
+	default:
+		t.Fatal("empty recovery list did not signal fresh negotiation before the watchdog")
+	}
+}
+
+func TestKnownEndpointRecoveryBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), endpointRecoveryBudget)
+		defer cancel()
+		var tried []string
+		tryKnownEndpoints(ctx, buildEndpointRecoveryOrder("current", []string{"later", "current", "third", "fourth"}), func(endpoint string) {
+			tried = append(tried, endpoint)
+		}, func() bool { return false })
+		if want := []string{"current", "later"}; !slices.Equal(tried, want) {
+			t.Fatalf("tried %v, want %v", tried, want)
+		}
+		if elapsed := time.Since(started); elapsed != 30*time.Second {
+			t.Fatalf("elapsed %v, want 30s", elapsed)
+		}
+	})
+}
+
+func TestKnownEndpointRecoveryListExhaustion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), endpointRecoveryBudget)
+		defer cancel()
+		tryKnownEndpoints(ctx, []string{"current"}, func(string) {}, func() bool { return false })
+		if elapsed := time.Since(started); elapsed != endpointRecoveryInterval {
+			t.Fatalf("elapsed %v, want one dwell", elapsed)
+		}
+	})
+}
+
+func TestKnownEndpointRecoveryCancelsDuringDwell(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		parent, cancelParent := context.WithCancel(context.Background())
+		defer cancelParent()
+		ctx, cancel := context.WithTimeout(parent, endpointRecoveryBudget)
+		defer cancel()
+		time.AfterFunc(time.Second, cancelParent)
+		var tried []string
+		tryKnownEndpoints(ctx, []string{"current", "next"}, func(endpoint string) {
+			tried = append(tried, endpoint)
+		}, func() bool { return false })
+		if elapsed := time.Since(started); elapsed != time.Second || !slices.Equal(tried, []string{"current"}) {
+			t.Fatalf("elapsed %v and tried %v, want one second and current only", elapsed, tried)
+		}
+	})
+}
+
+func TestEndpointRecoveryCancellationDiscardsPendingExhaustion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var workers sync.WaitGroup
+		cancel, exhausted := startWireGuardEndpointRecovery(context.Background(), &workers, nil, "", "", nil, nil, "")
+		synctest.Wait()
+		cancel()
+		workers.Wait()
+		select {
+		case <-exhausted:
+			t.Fatal("cancelled recovery left a pending exhaustion signal")
+		default:
+		}
+	})
+}
+
+func TestKnownEndpointRecoveryKeepsCandidateWithReceiveProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), endpointRecoveryBudget)
+		defer cancel()
+		var tried []string
+		active := tryKnownEndpoints(ctx, []string{"current", "next"}, func(endpoint string) {
+			tried = append(tried, endpoint)
+		}, func() bool {
+			return len(tried) == 1
+		})
+		if !active || !slices.Equal(tried, []string{"current"}) {
+			t.Fatalf("active %v, tried %v; want to keep current", active, tried)
+		}
+	})
 }

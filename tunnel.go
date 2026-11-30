@@ -37,8 +37,7 @@ type tunnelParams struct {
 const (
 	wireGuardRecentHandshakeWindow = 3 * time.Minute
 	endpointRecoveryInterval       = 15 * time.Second
-	endpointRecoveryMaxBackoff     = 30 * time.Second
-	endpointRecoveryRounds         = 2
+	endpointRecoveryBudget         = 30 * time.Second
 
 	// privateCandidateHandshakeTimeout covers a private/link-local guess: it's
 	// either reachable almost immediately or it's simply not on our LAN.
@@ -57,6 +56,11 @@ const (
 )
 
 var errTunnelRenegotiationRequired = errors.New("known WireGuard endpoints exhausted; fresh Teleport negotiation required")
+
+type endpointRecoveryResult struct {
+	active   bool
+	baseline wireGuardPeerStats
+}
 
 type wireGuardPeerStats struct {
 	endpoint      string
@@ -173,6 +177,8 @@ func runTunnel(ctx context.Context, p tunnelParams) error {
 	knownEndpoints := append([]string{p.endpoint}, p.candidateQueue...)
 	baseline := readWireGuardPeerStats(dev)
 	var recoveryCancel context.CancelFunc
+	var recoveryResult <-chan endpointRecoveryResult
+	var recoveryStarted time.Time
 	defer func() {
 		if recoveryCancel != nil {
 			recoveryCancel()
@@ -187,6 +193,16 @@ func runTunnel(ctx context.Context, p tunnelParams) error {
 				recoveryCancel()
 			}
 			return err
+		case result := <-recoveryResult:
+			current := readWireGuardPeerStats(dev)
+			if !result.active && !wireGuardPathActiveSince(result.baseline, current, time.Now()) {
+				return errTunnelRenegotiationRequired
+			}
+			recoveryCancel()
+			recoveryCancel = nil
+			recoveryResult = nil
+			baseline = current
+			appLog.Info("WireGuard progressed during recovery; keeping tunnel up", "recovery_elapsed", time.Since(recoveryStarted).Round(time.Millisecond))
 		case <-renegotiate:
 			if recoveryCancel != nil {
 				recoveryCancel()
@@ -200,7 +216,8 @@ func runTunnel(ctx context.Context, p tunnelParams) error {
 				if recoveryCancel != nil {
 					recoveryCancel()
 					recoveryCancel = nil
-					appLog.Info("WireGuard tunnel reestablished")
+					recoveryResult = nil
+					appLog.Info("WireGuard tunnel reestablished", "recovery_elapsed", time.Since(recoveryStarted).Round(time.Millisecond))
 				}
 			case udpEchoStartupFailed:
 				appLog.Warn("WireGuard startup endpoints exhausted; requesting fresh Teleport negotiation")
@@ -213,21 +230,23 @@ func runTunnel(ctx context.Context, p tunnelParams) error {
 				}
 				if recoveryCancel == nil {
 					appLog.Warn("WireGuard tunnel unhealthy; starting automatic endpoint recovery")
-					recoveryCancel = startWireGuardEndpointRecovery(lifecycleCtx, &workerWG, dev, peerPubHex, current.endpoint, knownEndpoints, p.sockets, p.stunSecret, renegotiate)
+					recoveryStarted = time.Now()
+					recoveryCancel, recoveryResult = startWireGuardEndpointRecovery(lifecycleCtx, &workerWG, dev, peerPubHex, current.endpoint, knownEndpoints, p.sockets, p.stunSecret)
 				}
 			}
 		}
 	}
 }
 
-func startWireGuardEndpointRecovery(parent context.Context, wg *sync.WaitGroup, dev *device.Device, peerPubHex, currentEndpoint string, knownEndpoints []string, sockets *udpSockets, stunSecret string, exhausted chan<- struct{}) context.CancelFunc {
+func startWireGuardEndpointRecovery(parent context.Context, wg *sync.WaitGroup, dev *device.Device, peerPubHex, currentEndpoint string, knownEndpoints []string, sockets *udpSockets, stunSecret string) (context.CancelFunc, <-chan endpointRecoveryResult) {
 	recoveryCtx, cancel := context.WithCancel(parent)
+	result := make(chan endpointRecoveryResult)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		recoverWireGuardEndpoints(recoveryCtx, dev, peerPubHex, currentEndpoint, knownEndpoints, sockets, stunSecret, exhausted)
+		recoverWireGuardEndpoints(recoveryCtx, dev, peerPubHex, currentEndpoint, knownEndpoints, sockets, stunSecret, result)
 	}()
-	return cancel
+	return cancel, result
 }
 
 func readWireGuardPeerStats(dev *device.Device) wireGuardPeerStats {
@@ -277,39 +296,63 @@ func wireGuardPathActiveSince(baseline, current wireGuardPeerStats, now time.Tim
 	return !current.lastHandshake.IsZero() && now.Sub(current.lastHandshake) <= wireGuardRecentHandshakeWindow
 }
 
-func recoverWireGuardEndpoints(ctx context.Context, dev *device.Device, peerPubHex, currentEndpoint string, knownEndpoints []string, sockets *udpSockets, stunSecret string, exhausted chan<- struct{}) {
-	backoff := 5 * time.Second
-	for round := 1; round <= endpointRecoveryRounds; round++ {
-		endpoints := buildEndpointRecoveryOrder(currentEndpoint, knownEndpoints)
-		for _, endpoint := range endpoints {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-			if err := switchEndpoint(dev, peerPubHex, endpoint, sockets, stunSecret); err != nil {
-				appLog.Warn("automatic endpoint recovery update failed", "endpoint", endpoint, "error", err)
-			} else {
-				appLog.Warn("automatic endpoint recovery trying candidate", "endpoint", endpoint, "round", round)
-				currentEndpoint = endpoint
-			}
-			if !waitForContext(ctx, endpointRecoveryInterval) {
-				return
-			}
+func recoverWireGuardEndpoints(ctx context.Context, dev *device.Device, peerPubHex, currentEndpoint string, knownEndpoints []string, sockets *udpSockets, stunSecret string, result chan<- endpointRecoveryResult) {
+	started := time.Now()
+	scan, cancel := context.WithTimeout(ctx, endpointRecoveryBudget)
+	defer cancel()
+
+	baseline := readWireGuardPeerStats(dev)
+	active := tryKnownEndpoints(scan, buildEndpointRecoveryOrder(currentEndpoint, knownEndpoints), func(endpoint string) {
+		baseline = readWireGuardPeerStats(dev)
+		if err := switchEndpoint(dev, peerPubHex, endpoint, sockets, stunSecret); err != nil {
+			appLog.Warn("automatic endpoint recovery update failed", "endpoint", endpoint, "error", err)
+		} else {
+			appLog.Warn("automatic endpoint recovery trying candidate", "endpoint", endpoint)
 		}
-		appLog.Warn("automatic endpoint recovery exhausted candidates; retrying", "backoff", backoff.Round(time.Second))
-		if !waitForContext(ctx, backoff) {
-			return
-		}
-		backoff *= 2
-		if backoff > endpointRecoveryMaxBackoff {
-			backoff = endpointRecoveryMaxBackoff
-		}
+	}, func() bool {
+		current := readWireGuardPeerStats(dev)
+		return wireGuardPathActiveSince(baseline, current, time.Now())
+	})
+	deadline, _ := scan.Deadline()
+	reason := "list exhausted"
+	switch {
+	case ctx.Err() != nil:
+		reason = "cancelled"
+	case active:
+		reason = "recovered"
+	case !time.Now().Before(deadline):
+		reason = "deadline"
+	}
+	appLog.Info("automatic endpoint recovery scan ended", "reason", reason, "elapsed", time.Since(started).Round(time.Millisecond))
+	if ctx.Err() != nil {
+		return
 	}
 	select {
-	case exhausted <- struct{}{}:
+	case result <- endpointRecoveryResult{active: active, baseline: baseline}:
 	case <-ctx.Done():
 	}
+}
+
+// The scan deadline interrupts the current dwell and prevents starting another switch.
+func tryKnownEndpoints(ctx context.Context, endpoints []string, attempt func(string), pathActive func() bool) bool {
+	deadline, _ := ctx.Deadline()
+	for _, endpoint := range endpoints {
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			break
+		}
+		attempt(endpoint)
+		dwellFinished := waitForContext(ctx, endpointRecoveryInterval)
+		if ctx.Err() == context.Canceled {
+			break
+		}
+		if pathActive() {
+			return true
+		}
+		if !dwellFinished {
+			break
+		}
+	}
+	return false
 }
 
 func buildEndpointRecoveryOrder(current string, known []string) []string {
