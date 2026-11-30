@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -272,6 +273,27 @@ func TestNormalizeInviteSecret(t *testing.T) {
 		if _, err := normalizeInviteSecret(input); err == nil {
 			t.Fatalf("normalizeInviteSecret(%q) unexpectedly succeeded", input)
 		}
+	}
+}
+
+func TestAPIRequestRejectsRedirect(t *testing.T) {
+	var targetCalled atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetCalled.Store(true)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer target.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+	_, err := apiRequestContext(context.Background(), origin.URL, http.MethodPost, "/", "", map[string]string{"request": "test"})
+	var apiErr *apiError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("expected a rejected redirect, got %v", err)
+	}
+	if targetCalled.Load() {
+		t.Fatal("client contacted the redirect target")
 	}
 }
 

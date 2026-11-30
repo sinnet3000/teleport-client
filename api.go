@@ -139,6 +139,13 @@ func normalizeInviteSecret(value string) (string, error) {
 	return strings.ToLower(value), nil
 }
 
+var teleportHTTPClient = &http.Client{
+	Timeout: 30 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 func fetchMetadataContext(ctx context.Context, token string) (*metadataResponse, error) {
 	started := time.Now()
 	appLog.Debug("API request", "method", http.MethodGet, "path", "/metadata")
@@ -149,8 +156,7 @@ func fetchMetadataContext(ctx context.Context, token string) (*metadataResponse,
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := teleportHTTPClient.Do(req)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, fmt.Errorf("api GET /metadata request canceled: %w", ctxErr)
@@ -163,7 +169,7 @@ func fetchMetadataContext(ctx context.Context, token string) (*metadataResponse,
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		debugAPIErrorResponse(appLog, http.MethodGet, "/metadata", data, token)
 		return nil, fmt.Errorf("api GET /metadata: %s (response body omitted)", resp.Status)
 	}
@@ -225,8 +231,7 @@ func apiRequestContext(ctx context.Context, baseURL, method, path, token string,
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := teleportHTTPClient.Do(req)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, &apiError{err: fmt.Errorf("api %s %s request canceled: %w", method, path, ctxErr)}
@@ -240,7 +245,7 @@ func apiRequestContext(ctx context.Context, baseURL, method, path, token string,
 	defer resp.Body.Close()
 	appLog.Debug("API response", "method", method, "path", path, "status", resp.StatusCode, "duration", time.Since(started).Round(time.Millisecond))
 	data, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		knownSecrets := append([]string{token}, collectSensitiveStrings(reqBody)...)
 		debugAPIErrorResponse(appLog, method, path, data, knownSecrets...)
 		return nil, &apiError{StatusCode: resp.StatusCode, err: fmt.Errorf("api %s %s: %s (response body omitted)", method, path, resp.Status)}
