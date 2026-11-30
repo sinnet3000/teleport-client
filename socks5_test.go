@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -212,5 +213,86 @@ func TestSocks5HandshakeNoAuth(t *testing.T) {
 	conn := dialTestSocks5(t, startTestSocks5Server(t, socks5Auth{}))
 	if method := socks5Greet(t, conn, socks5MethodNoAuth); method != socks5MethodNoAuth {
 		t.Fatalf("selected method = %#x, want %#x", method, socks5MethodNoAuth)
+	}
+}
+
+func listenTestTCP(t *testing.T) net.Listener {
+	t.Helper()
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	return listener
+}
+
+func TestSocks5ProxyClosesAcceptedClient(t *testing.T) {
+	listener := listenTestTCP(t)
+	proxy := serveSocks5Proxy(listener, socks5HandshakeTimeout)
+	t.Cleanup(func() { _ = proxy.Close() })
+
+	client := dialTestSocks5(t, listener.Addr().String())
+	if method := socks5Greet(t, client, socks5MethodNoAuth); method != socks5MethodNoAuth {
+		t.Fatalf("unexpected authentication method %d", method)
+	}
+	if err := proxy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("accepted socket did not close: %v", err)
+	}
+}
+
+func TestSocks5ProxyHandshakeDeadline(t *testing.T) {
+	listener := listenTestTCP(t)
+	proxy := serveSocks5Proxy(listener, 50*time.Millisecond)
+	t.Cleanup(func() { _ = proxy.Close() })
+
+	client := dialTestSocks5(t, listener.Addr().String())
+	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("idle handshake did not close: %v", err)
+	}
+}
+
+func TestSocks5ProxyRelaysAfterHandshakeDeadline(t *testing.T) {
+	target := listenTestTCP(t)
+	go func() {
+		conn, err := target.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		payload := make([]byte, 4)
+		if _, err := io.ReadFull(conn, payload); err == nil {
+			_, _ = conn.Write(payload)
+		}
+	}()
+
+	const handshakeTimeout = 500 * time.Millisecond
+	listener := listenTestTCP(t)
+	proxy := serveSocks5Proxy(listener, handshakeTimeout)
+	t.Cleanup(func() { _ = proxy.Close() })
+
+	client := dialTestSocks5(t, listener.Addr().String())
+	if method := socks5Greet(t, client, socks5MethodNoAuth); method != socks5MethodNoAuth {
+		t.Fatalf("unexpected authentication method %d", method)
+	}
+	request := binary.BigEndian.AppendUint16([]byte{5, 1, 0, 1, 127, 0, 0, 1}, uint16(target.Addr().(*net.TCPAddr).Port))
+	if _, err := client.Write(request); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(client, reply); err != nil || reply[1] != 0 {
+		t.Fatalf("CONNECT failed: reply=%x err=%v", reply, err)
+	}
+
+	time.Sleep(handshakeTimeout)
+	if _, err := client.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 4)
+	if _, err := io.ReadFull(client, payload); err != nil || string(payload) != "ping" {
+		t.Fatalf("relay after handshake deadline: payload=%q err=%v", payload, err)
 	}
 }

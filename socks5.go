@@ -7,9 +7,11 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
-	"github.com/things-go/go-socks5"
 	"github.com/sinnet3000/teleport-client/internal/tunnet"
+	"github.com/things-go/go-socks5"
 )
 
 // tunnelSocksResolver keeps SOCKS hostname resolution inside the Teleport
@@ -25,9 +27,14 @@ type loggedSocksConn struct {
 	target  string
 }
 
+const socks5HandshakeTimeout = 10 * time.Second
+
 type socks5Proxy struct {
 	listener net.Listener
 	done     chan struct{}
+
+	mu      sync.Mutex
+	clients map[net.Addr]net.Conn
 }
 
 // socks5Auth is optional username/password authentication for the local
@@ -58,7 +65,49 @@ func (p *socks5Proxy) Close() error {
 	if p.done != nil {
 		<-p.done
 	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, client := range p.clients {
+		_ = client.Close()
+	}
 	return err
+}
+
+func (p *socks5Proxy) serve(server *socks5.Server, handshakeTimeout time.Duration) {
+	defer close(p.done)
+	defer p.listener.Close()
+	for {
+		client, err := p.listener.Accept()
+		if err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				appLog.Error("SOCKS5 proxy stopped", "error", err)
+			}
+			return
+		}
+		if err := client.SetReadDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+			_ = client.Close()
+			continue
+		}
+		addr := client.RemoteAddr()
+		p.mu.Lock()
+		p.clients[addr] = client
+		p.mu.Unlock()
+		go func() {
+			_ = server.ServeConn(client)
+			p.mu.Lock()
+			delete(p.clients, addr)
+			p.mu.Unlock()
+		}()
+	}
+}
+
+// Allow is called after the library has parsed the client's SOCKS request.
+// Remove the handshake deadline before the connection begins relaying data.
+func (p *socks5Proxy) Allow(ctx context.Context, req *socks5.Request) (context.Context, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	client := p.clients[req.RemoteAddr]
+	return ctx, client != nil && client.SetReadDeadline(time.Time{}) == nil
 }
 
 func (c *loggedSocksConn) Close() error {
@@ -97,7 +146,7 @@ func startSocks5Proxy(addr string, auth socks5Auth, tunnelNet *tunnet.Net) (*soc
 	if err != nil {
 		return nil, fmt.Errorf("listen SOCKS5 %s: %w", addr, err)
 	}
-	server := socks5.NewServer(
+	proxy := serveSocks5Proxy(listener, socks5HandshakeTimeout,
 		socks5.WithDial(func(ctx context.Context, network, target string) (net.Conn, error) {
 			appLog.Debug("SOCKS opening tunnel connection", "network", network, "target", target)
 			if host, _, err := net.SplitHostPort(target); err == nil {
@@ -118,13 +167,6 @@ func startSocks5Proxy(addr string, auth socks5Auth, tunnelNet *tunnet.Net) (*soc
 		socks5.WithResolver(tunnelSocksResolver{net: tunnelNet}),
 		socks5.WithAuthMethods(socks5AuthMethods(auth)),
 	)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if err := server.Serve(listener); err != nil && !errors.Is(err, net.ErrClosed) {
-			appLog.Error("SOCKS5 proxy stopped", "error", err)
-		}
-	}()
 	if !auth.enabled() {
 		if host, _, err := net.SplitHostPort(addr); err == nil && !isLoopbackBindHost(host) {
 			appLog.Warn("SOCKS5 proxy bound to a non-loopback address with no authentication; any client that can reach this listener can use the tunnel",
@@ -132,7 +174,18 @@ func startSocks5Proxy(addr string, auth socks5Auth, tunnelNet *tunnet.Net) (*soc
 		}
 	}
 	appLog.Info("SOCKS5 proxy listening", "address", listener.Addr().String(), "transport", "Teleport", "auth", authLogMode(auth))
-	return &socks5Proxy{listener: listener, done: done}, nil
+	return proxy, nil
+}
+
+func serveSocks5Proxy(listener net.Listener, handshakeTimeout time.Duration, options ...socks5.Option) *socks5Proxy {
+	proxy := &socks5Proxy{
+		listener: listener,
+		done:     make(chan struct{}),
+		clients:  make(map[net.Addr]net.Conn),
+	}
+	server := socks5.NewServer(append(options, socks5.WithRule(proxy))...)
+	go proxy.serve(server, handshakeTimeout)
+	return proxy
 }
 
 func authLogMode(auth socks5Auth) string {
